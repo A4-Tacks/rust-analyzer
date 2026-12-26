@@ -1,7 +1,10 @@
 use std::iter;
 
 use either::Either;
-use hir::{Adt, AsAssocItem, Crate, FindPathConfig, HasAttrs, ModuleDef, Semantics};
+use hir::{
+    Adt, AsAssocItem, Crate, FindPathConfig, HasAttrs, HasCrate, HasVisibility, ModuleDef,
+    Semantics,
+};
 use ide_db::RootDatabase;
 use ide_db::syntax_helpers::suggest_name;
 use ide_db::{famous_defs::FamousDefs, helpers::mod_path_to_ast_with_factory};
@@ -109,7 +112,7 @@ pub(crate) fn add_missing_match_arms(acc: &mut Assists, ctx: &AssistContext<'_, 
     ) = if let Some(enum_def) = resolve_enum_def(&ctx.sema, &expr, self_ty.as_ref()) {
         let is_non_exhaustive = enum_def.is_non_exhaustive(ctx.db(), module.krate(ctx.db()));
 
-        let variants = enum_def.variants(ctx.db());
+        let variants = enum_def.variants(ctx.db(), module);
 
         let has_hidden_variants = variants
             .iter()
@@ -143,7 +146,7 @@ pub(crate) fn add_missing_match_arms(acc: &mut Assists, ctx: &AssistContext<'_, 
         let mut n_arms = 1;
         let variants_of_enums: Vec<Vec<ExtendedVariant>> = enum_defs
             .into_iter()
-            .map(|enum_def| enum_def.variants(ctx.db()))
+            .map(|enum_def| enum_def.variants(ctx.db(), module))
             .inspect(|variants| n_arms *= variants.len())
             .collect();
 
@@ -185,7 +188,7 @@ pub(crate) fn add_missing_match_arms(acc: &mut Assists, ctx: &AssistContext<'_, 
         resolve_array_of_enum_def(&ctx.sema, &expr, self_ty.as_ref())
     {
         let is_non_exhaustive = enum_def.is_non_exhaustive(ctx.db(), module.krate(ctx.db()));
-        let variants = enum_def.variants(ctx.db());
+        let variants = enum_def.variants(ctx.db(), module);
 
         if len.pow(variants.len() as u32) > 256 {
             return None;
@@ -485,6 +488,7 @@ fn does_pat_match_variant(pat: &Pat, var: &Pat) -> bool {
 enum ExtendedEnum {
     Bool,
     Enum { enum_: hir::Enum, use_self: bool },
+    Record { record: hir::Struct, assocs: Vec<hir::Const>, use_self: bool },
 }
 
 #[derive(Eq, PartialEq, Clone, Copy, Debug)]
@@ -492,6 +496,7 @@ enum ExtendedVariant {
     True,
     False,
     Variant { variant: hir::EnumVariant, use_self: bool },
+    AssocConst { record: hir::Struct, assoc: hir::Const, use_self: bool },
 }
 
 impl ExtendedVariant {
@@ -518,22 +523,68 @@ impl ExtendedEnum {
         }
     }
 
+    fn record(
+        db: &RootDatabase,
+        record: hir::Struct,
+        record_ty: &hir::Type<'_>,
+        self_ty: Option<&hir::Type<'_>>,
+    ) -> Option<Self> {
+        let is_trivial = |ty: hir::Type<'_>| {
+            // FIXME: Implement correct structural equality check
+            ty.is_copy(db) && !ty.is_raw_ptr()
+        };
+        if record.fields(db).iter().any(|it| !is_trivial(it.ty(db))) {
+            cov_mark::hit!(add_missing_match_arms_record_non_trivial);
+            return None;
+        }
+        let mut value_map = ide_db::FxIndexMap::default();
+        let display_target = hir::DisplayTarget::from_crate(db, record.krate(db).into());
+
+        let record_ty_inst = &record_ty.instantiate_with_errors(db);
+        record_ty.iterate_assoc_items(db, |assoc| {
+            if let hir::AssocItem::Const(it) = assoc
+                && it.ty(db).could_unify_with_deeply(db, record_ty_inst)
+            {
+                value_map.entry(it.eval(db).ok()?.render(db, display_target)).or_insert(it);
+            }
+            None::<()>
+        });
+
+        // XXX: Should this consider visibility (is_visible_from module)?
+        if value_map.len() < 2 {
+            cov_mark::hit!(add_missing_match_arms_record_assoc_too_few);
+            return None;
+        }
+
+        Some(ExtendedEnum::Record {
+            record,
+            assocs: value_map.into_values().collect(),
+            use_self: self_ty.is_some_and(|self_ty| self_ty.could_unify_with_deeply(db, record_ty)),
+        })
+    }
+
     fn is_non_exhaustive(&self, db: &RootDatabase, krate: Crate) -> bool {
         match self {
             ExtendedEnum::Enum { enum_: e, .. } => {
                 e.attrs(db).is_non_exhaustive() && e.module(db).krate(db) != krate
             }
+            ExtendedEnum::Record { .. } => true,
             _ => false,
         }
     }
 
-    fn variants(&self, db: &RootDatabase) -> Vec<ExtendedVariant> {
+    fn variants(&self, db: &RootDatabase, module: hir::Module) -> Vec<ExtendedVariant> {
         match *self {
             ExtendedEnum::Enum { enum_: e, use_self } => e
                 .variants(db)
                 .into_iter()
                 .map(|variant| ExtendedVariant::Variant { variant, use_self })
                 .collect::<Vec<_>>(),
+            ExtendedEnum::Record { record, ref assocs, use_self } => assocs
+                .iter()
+                .filter(|it| it.is_visible_from(db, module))
+                .map(|&assoc| ExtendedVariant::AssocConst { record, assoc, use_self })
+                .collect(),
             ExtendedEnum::Bool => {
                 Vec::<ExtendedVariant>::from([ExtendedVariant::True, ExtendedVariant::False])
             }
@@ -548,6 +599,7 @@ fn resolve_enum_def(
 ) -> Option<ExtendedEnum> {
     sema.type_of_expr(expr)?.adjusted().autoderef(sema.db).find_map(|ty| match ty.as_adt() {
         Some(Adt::Enum(e)) => Some(ExtendedEnum::enum_(sema.db, e, &ty, self_ty)),
+        Some(Adt::Struct(s)) => ExtendedEnum::record(sema.db, s, &ty, self_ty),
         _ => ty.is_bool().then_some(ExtendedEnum::Bool),
     })
 }
@@ -565,6 +617,7 @@ fn resolve_tuple_of_enum_def(
             ty.autoderef(sema.db).find_map(|ty| {
                 match ty.as_adt() {
                     Some(Adt::Enum(e)) => Some(ExtendedEnum::enum_(sema.db, e, &ty, self_ty)),
+                    Some(Adt::Struct(s)) => ExtendedEnum::record(sema.db, s, &ty, self_ty),
                     // For now we only handle expansion for a tuple of enums. Here
                     // we map non-enum items to None and rely on `collect` to
                     // convert Vec<Option<hir::Enum>> into Option<Vec<hir::Enum>>.
@@ -584,6 +637,7 @@ fn resolve_array_of_enum_def(
     sema.type_of_expr(expr)?.adjusted().as_array(sema.db).and_then(|(ty, len)| {
         ty.autoderef(sema.db).find_map(|ty| match ty.as_adt() {
             Some(Adt::Enum(e)) => Some((ExtendedEnum::enum_(sema.db, e, &ty, self_ty), len)),
+            Some(Adt::Struct(s)) => Some((ExtendedEnum::record(sema.db, s, &ty, self_ty)?, len)),
             _ => ty.is_bool().then_some((ExtendedEnum::Bool, len)),
         })
     })
@@ -597,19 +651,37 @@ fn build_pat(
     cfg: FindPathConfig,
 ) -> Option<ast::Pat> {
     let db = ctx.db();
+    let edition = module.krate(db).edition(db);
+    let make_self_path = |name: hir::Name| {
+        make.path_from_segments(
+            [
+                make.path_segment(make.name_ref_self_ty()),
+                make.path_segment(make.name_ref(&name.display(db, edition).to_smolstr())),
+            ],
+            false,
+        )
+    };
+
     match var {
-        ExtendedVariant::Variant { variant: var, use_self } => {
-            let edition = module.krate(db).edition(db);
+        ExtendedVariant::AssocConst { record, assoc, use_self } => {
             let path = if use_self {
-                make.path_from_segments(
-                    [
-                        make.path_segment(make.name_ref_self_ty()),
-                        make.path_segment(
-                            make.name_ref(&var.name(db).display(db, edition).to_smolstr()),
-                        ),
-                    ],
-                    false,
+                make_self_path(assoc.name(db)?)
+            } else {
+                let base = mod_path_to_ast_with_factory(
+                    make,
+                    &module.find_path(db, ModuleDef::from(record), cfg)?,
+                    edition,
+                );
+                make.path_concat(
+                    base,
+                    make.ident_path(&assoc.name(db)?.display(db, edition).to_smolstr()),
                 )
+            };
+            Some(make.path_pat(path))
+        }
+        ExtendedVariant::Variant { variant: var, use_self } => {
+            let path = if use_self {
+                make_self_path(var.name(db))
             } else {
                 mod_path_to_ast_with_factory(
                     make,
@@ -2474,6 +2546,97 @@ fn f() {
     match value {
         E::A => ${1:todo!()},
         E::B(s1, s2) => ${2:todo!()},$0
+    }
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn struct_assoc_const_pattern() {
+        check_assist(
+            add_missing_match_arms,
+            r#"
+//- minicore: copy
+struct S(u8);
+impl S {
+    const FOO: Self = S(0);
+    const BAR: Self = S(1);
+    const BAZ: Self = S(2);
+    const DUP: S    = S(2);
+    const OTHER1: i8 = 2;
+    const OTHER2: i8 = 3;
+}
+
+fn f() {
+    match S::FOO {
+        $0
+    }
+}
+"#,
+            r#"
+struct S(u8);
+impl S {
+    const FOO: Self = S(0);
+    const BAR: Self = S(1);
+    const BAZ: Self = S(2);
+    const DUP: S    = S(2);
+    const OTHER1: i8 = 2;
+    const OTHER2: i8 = 3;
+}
+
+fn f() {
+    match S::FOO {
+        S::FOO => ${1:todo!()},
+        S::BAR => ${2:todo!()},
+        S::BAZ => ${3:todo!()},
+        _ => ${4:todo!()},$0
+    }
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn struct_assoc_const_pattern_too_few() {
+        cov_mark::check!(add_missing_match_arms_record_assoc_too_few);
+        check_assist_not_applicable(
+            add_missing_match_arms,
+            r#"
+//- minicore: copy
+struct S(u8);
+impl S {
+    const FOO: Self = S(0);
+    const OTHER1: i8 = 2;
+    const OTHER2: i8 = 3;
+}
+
+fn f() {
+    match S::FOO {
+        $0
+    }
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn struct_assoc_const_pattern_on_complex_field() {
+        cov_mark::check!(add_missing_match_arms_record_non_trivial);
+        check_assist_not_applicable(
+            add_missing_match_arms,
+            r#"
+//- minicore: copy
+struct S(*const str);
+impl S {
+    const FOO: Self = S(&raw const *"0");
+    const BAR: Self = S(&raw const *"1");
+    const BAZ: Self = S(&raw const *"2");
+}
+
+fn f() {
+    match S::FOO {
+        $0
     }
 }
 "#,
